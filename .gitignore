@@ -1,0 +1,10 @@
+
+.env
+venv/
+__pycache__/
+*.pyc
+*.pkl
+app/ml/models/*
+!app/ml/models/.gitkeep
+alembic/versions/*.pyc
+.pytest_cache/
