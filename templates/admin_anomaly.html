@@ -1,132 +1,419 @@
 {% extends "admin_base.html" %} {% block content %}
-<div class="row">
-  <div class="col-md-4 mb-4">
+<div class="row g-4">
+  <div class="col-12">
     <div class="card border-0 shadow-sm">
       <div class="card-body">
         <h5 class="card-title fw-semibold mb-3">
           <i class="bi bi-cpu"></i> Jalankan Analisis
         </h5>
-        <p class="text-muted small">
-          Pilih periode bulan data kunjungan untuk proses evaluasi nilai utilitas dan deteksi pola anomali menggunakan metode ARAS (Additive Ratio Assessment).
+        <p class="text-muted small mb-3">
+          Analisis pola kunjungan per pengunjung dengan Metode ARAS (Additive
+          Ratio Assessment).
         </p>
-
-        <div class="mb-3">
-          <label class="form-label">Pilih Bulan</label>
-          <input
-            type="month"
-            class="form-control"
-            id="analysisMonth"
-            value="2026-11"
-          />
+        <div class="row g-3 align-items-end">
+          <div class="col-md-4 col-lg-3">
+            <label class="form-label" for="analysisMonth">Pilih Bulan</label>
+            <input type="month" class="form-control" id="analysisMonth" />
+          </div>
+          <div class="col-md-auto">
+            <button class="btn btn-primary" id="btnRunAnalysis" type="button">
+              <span
+                id="spinner"
+                class="spinner-border spinner-border-sm d-none"
+                role="status"
+                aria-hidden="true"
+              ></span>
+              Jalankan Analisis
+            </button>
+          </div>
+          <div class="col-md-auto">
+            <button class="btn btn-outline-success" id="btnExportAnalysis" type="button">
+              <i class="bi bi-file-earmark-excel"></i> Export Excel
+            </button>
+          </div>
         </div>
-        <button
-          class="btn btn-primary w-100"
-          id="btnRunAnalysis"
-          onclick="runAnalysis()"
-        >
-          <span
-            id="spinner"
-            class="spinner-border spinner-border-sm d-none"
-            role="status"
-            aria-hidden="true"
-          ></span>
-          Jalankan Analisis
-        </button>
       </div>
     </div>
   </div>
 
-  <div class="col-md-8">
+  <div class="col-12">
     <div class="card border-0 shadow-sm">
-      <div class="card-header bg-white py-3">
+      <div
+        class="card-header bg-white py-3 d-flex flex-wrap justify-content-between align-items-center gap-3"
+      >
         <h5 class="mb-0 fw-semibold">
           <i class="bi bi-exclamation-triangle text-danger"></i> Hasil Deteksi
           Anomali
         </h5>
+        <div class="input-group input-group-sm" style="max-width: 360px">
+          <span class="input-group-text"><i class="bi bi-search"></i></span>
+          <input
+            type="search"
+            class="form-control"
+            id="anomalySearch"
+            placeholder="Cari nama pengunjung / kode QR..."
+            aria-label="Cari nama pengunjung atau kode QR"
+          />
+        </div>
       </div>
       <div class="card-body p-0">
-        <table class="table table-hover mb-0">
-          <thead class="table-light">
-            <tr>
-              <th>Kode QR</th>
-              <th>Nama</th>
-              <th>Skor Anomali</th>
-              <th>Status</th>
-            </tr>
-          </thead>
-          <tbody id="anomaly-table-body">
-            <tr>
-              <td colspan="4" class="text-center py-4 text-muted">
-                Belum ada data analisis.
-              </td>
-            </tr>
-          </tbody>
-        </table>
+        <div class="table-responsive">
+          <table class="table table-hover align-middle mb-0">
+            <thead class="table-light">
+              <tr>
+                <th>Kode QR</th>
+                <th>Nama</th>
+                <th>Frekuensi Kunjungan</th>
+                <th>
+                  Skor Anomali (Ki)
+                  <small class="d-block text-muted fw-normal">(≥ 0.5 Anomali)</small>
+                </th>
+                <th>Status</th>
+                <th>Keterangan</th>
+                <th>Info Teguran &amp; Action</th>
+              </tr>
+            </thead>
+            <tbody id="anomaly-table-body">
+              <tr>
+                <td colspan="7" class="text-center py-4 text-muted">
+                  Pilih bulan untuk memuat hasil analisis.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <div
+        class="card-footer bg-white d-flex justify-content-between align-items-center py-3"
+      >
+        <span class="text-muted small" id="anomaly-pagination-info">Menampilkan 0 data</span>
+        <div class="d-flex gap-2">
+          <button class="btn btn-sm btn-outline-secondary" id="anomalyPrevious" type="button">
+            Previous
+          </button>
+          <button class="btn btn-sm btn-outline-secondary" id="anomalyNext" type="button">
+            Next
+          </button>
+        </div>
       </div>
     </div>
   </div>
 </div>
 
+<div
+  class="modal fade"
+  id="anomalyActionModal"
+  tabindex="-1"
+  aria-labelledby="anomalyActionModalLabel"
+  aria-hidden="true"
+>
+  <div class="modal-dialog">
+    <form class="modal-content" id="anomalyActionForm">
+      <div class="modal-header">
+        <h5 class="modal-title" id="anomalyActionModalLabel">Tindak Lanjut Anomali</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Tutup"></button>
+      </div>
+      <div class="modal-body">
+        <p class="small text-muted" id="anomalyActionVisitor"></p>
+        <div class="alert alert-warning d-none" id="securityEntryReport">
+          <strong>Catatan masuk dari security</strong>
+          <div class="small mt-1" id="securityEntryMeta"></div>
+          <p class="mb-0 mt-2" id="securityEntryNote"></p>
+        </div>
+        <label for="anomalyActionNote" class="form-label">
+          Catatan approval admin <span class="text-danger">*</span>
+        </label>
+        <textarea
+          class="form-control"
+          id="anomalyActionNote"
+          rows="4"
+          required
+          maxlength="2000"
+        ></textarea>
+        <div class="invalid-feedback">Catatan approval wajib diisi.</div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">
+          Cancel
+        </button>
+        <button type="submit" class="btn btn-primary" id="anomalyActionApprove">
+          Approve &amp; bersihkan
+        </button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <script>
+  let anomalyData = [];
+  let anomalyPage = 1;
+  const anomalyPageSize = 10;
+  let selectedAnomaly = null;
+  let actionModal = null;
+
+  function escapeAnomalyHtml(value) {
+    return String(value ?? "").replace(/[&<>"']/g, (character) => {
+      const entities = {
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;",
+      };
+      return entities[character];
+    });
+  }
+
+  function visibleAnomalies() {
+    const term = document.getElementById("anomalySearch").value.trim().toLowerCase();
+    return anomalyData.filter((item) =>
+      `${item.nama || ""} ${item.kode_qr || item.kode || ""}`.toLowerCase().includes(term),
+    );
+  }
+
+  async function readApiResponse(response) {
+    const body = await response.text();
+    let result = null;
+    if (body) {
+      try {
+        result = JSON.parse(body);
+      } catch {
+        result = body;
+      }
+    }
+
+    if (!response.ok) {
+      const detail =
+        result && typeof result === "object" && result.detail
+          ? result.detail
+          : `Server mengembalikan HTTP ${response.status}${
+              typeof result === "string" && result.trim()
+                ? ` (respons non-JSON: ${result.slice(0, 160)})`
+                : ""
+            }. Periksa log backend.`;
+      throw new Error(detail);
+    }
+    if (typeof result === "string") {
+      throw new Error("Server mengembalikan respons sukses yang bukan JSON.");
+    }
+    return result;
+  }
+
+  function renderAnomalies() {
+    const tbody = document.getElementById("anomaly-table-body");
+    const filtered = visibleAnomalies();
+    const totalPages = Math.ceil(filtered.length / anomalyPageSize);
+    if (totalPages > 0) anomalyPage = Math.min(anomalyPage, totalPages);
+    else anomalyPage = 1;
+
+    const start = (anomalyPage - 1) * anomalyPageSize;
+    const pageItems = filtered.slice(start, start + anomalyPageSize);
+    if (!pageItems.length) {
+      tbody.innerHTML = `<tr><td colspan="7" class="text-center py-4 text-muted">${
+        anomalyData.length ? "Tidak ada hasil pencarian." : "Tidak ada data untuk bulan ini."
+      }</td></tr>`;
+    } else {
+      tbody.innerHTML = pageItems
+        .map((item) => {
+          const anomalous = item.status === "Anomali" || item.is_anomaly;
+          const statusClass = anomalous ? "bg-danger" : "bg-success";
+          const securityInfo = item.catatan_security
+            ? `<div class="small mt-1"><strong>Catatan masuk:</strong>
+                 ${escapeAnomalyHtml(item.catatan_security)}</div>
+               <div class="small text-muted">${escapeAnomalyHtml(item.security_by || "-")} ·
+                 ${escapeAnomalyHtml(item.security_at || "-")}</div>`
+            : "";
+          const actionButton = `<button class="btn btn-sm btn-outline-danger" type="button"
+              data-action-visitor="${escapeAnomalyHtml(item.identitas_pengunjung)}"
+              data-action-month="${escapeAnomalyHtml(item.periode_bulan || "")}"
+              data-action-name="${escapeAnomalyHtml(item.nama)}"
+              data-security-note="${escapeAnomalyHtml(item.catatan_security || "")}"
+              data-security-by="${escapeAnomalyHtml(item.security_by || "")}"
+              data-security-at="${escapeAnomalyHtml(item.security_at || "")}"
+              data-security-visit="${escapeAnomalyHtml(item.security_visit_id || "")}">
+              ${item.status_teguran === "Menunggu persetujuan" ? "Baca & Approve" : "Action"}
+            </button>`;
+          const actionInfo =
+            item.status_teguran === "Sudah ditegur" && !anomalous
+              ? `<span class="badge bg-success mb-1">Sudah ditegur / Bersih</span>
+                 <div class="small text-muted">${escapeAnomalyHtml(item.ditindak_oleh || "-")}</div>
+                 <div class="small text-muted">${escapeAnomalyHtml(item.catatan_teguran || "")}</div>
+                 ${securityInfo}`
+              : item.status_teguran === "Menunggu persetujuan"
+                ? `<span class="badge bg-warning text-dark mb-1">Menunggu persetujuan admin</span>
+                     <div class="small text-muted">Periode anomali: ${escapeAnomalyHtml(item.periode_bulan || "-")}</div>
+                   ${securityInfo}
+                   <div class="mt-1">${actionButton}</div>`
+              : anomalous
+                ? `<span class="badge bg-danger mb-1">Belum ditegur</span>
+                   <div>${actionButton}</div>`
+                : '<span class="text-muted">-</span>';
+          return `<tr class="${anomalous ? "table-danger" : ""}">
+            <td class="fw-bold font-monospace">${escapeAnomalyHtml(item.kode_qr || item.kode)}</td>
+            <td>${escapeAnomalyHtml(item.nama)}</td>
+            <td>${escapeAnomalyHtml(item.frekuensi)}x</td>
+            <td><span class="badge ${statusClass}">${Number(item.skor_anomali ?? item.skor).toFixed(4)}</span></td>
+            <td><span class="badge ${statusClass}">${escapeAnomalyHtml(item.status || (anomalous ? "Anomali" : "Normal"))}</span></td>
+            <td>${escapeAnomalyHtml(item.keterangan || "-")}</td>
+            <td>${actionInfo}</td>
+          </tr>`;
+        })
+        .join("");
+    }
+
+    document.getElementById("anomaly-pagination-info").textContent =
+      filtered.length === 0
+        ? "Menampilkan 0 data"
+        : `Menampilkan ${start + 1} - ${Math.min(start + anomalyPageSize, filtered.length)} dari ${filtered.length} data`;
+    document.getElementById("anomalyPrevious").disabled = anomalyPage <= 1;
+    document.getElementById("anomalyNext").disabled = anomalyPage >= totalPages;
+  }
+
   async function loadAnomalies() {
     const month = document.getElementById("analysisMonth").value;
     if (!month) return;
-
     const tbody = document.getElementById("anomaly-table-body");
     tbody.innerHTML =
-      '<tr><td colspan="4" class="text-center py-4 text-muted">Memuat data...</td></tr>';
-
+      '<tr><td colspan="7" class="text-center py-4 text-muted">Memuat data...</td></tr>';
     try {
-      const res = await fetch(`/api/v1/admin/anomalies?month=${month}`);
-      const data = await res.json();
-
-      tbody.innerHTML = "";
-      if (data.length === 0) {
-        tbody.innerHTML =
-          '<tr><td colspan="4" class="text-center py-4 text-muted">Tidak ada data untuk bulan ini.</td></tr>';
-        return;
-      }
-
-      data.forEach((item) => {
-        const rowClass = item.is_anomaly ? "table-danger" : "";
-        const badgeClass = item.is_anomaly ? "bg-danger" : "bg-success";
-        const statusText = item.is_anomaly ? "ANOMALI" : "NORMAL";
-
-        tbody.innerHTML += `
-                    <tr class="${rowClass}">
-                        <td class="fw-bold font-monospace">${item.kode}</td>
-                        <td>${item.nama}</td>
-                        <td><span class="badge ${badgeClass}">${item.skor}</span></td>
-                        <td><span class="badge ${badgeClass}">${statusText}</span></td>
-                    </tr>
-                `;
-      });
+      const response = await fetch(
+        `/api/v1/admin/anomalies?month=${encodeURIComponent(month)}`,
+      );
+      const result = await readApiResponse(response);
+      anomalyData = result;
+      anomalyPage = 1;
+      renderAnomalies();
     } catch (error) {
       console.error("Gagal memuat anomali:", error);
-      tbody.innerHTML =
-        '<tr><td colspan="4" class="text-center py-4 text-danger">Gagal memuat data.</td></tr>';
+      tbody.innerHTML = `<tr><td colspan="7" class="text-center py-4 text-danger">${escapeAnomalyHtml(error.message || "Gagal memuat data.")}</td></tr>`;
     }
   }
 
-  function runAnalysis() {
-    const btn = document.getElementById("btnRunAnalysis");
+  async function runAnalysis() {
+    const month = document.getElementById("analysisMonth").value;
+    if (!month) {
+      alert("Pilih bulan analisis terlebih dahulu.");
+      return;
+    }
+    const button = document.getElementById("btnRunAnalysis");
     const spinner = document.getElementById("spinner");
-
-    // Simulasi loading (Nanti diganti dengan pemanggilan Celery API)
-    btn.disabled = true;
+    button.disabled = true;
     spinner.classList.remove("d-none");
-
-    setTimeout(() => {
-      btn.disabled = false;
+    try {
+      const response = await fetch(
+        `/api/v1/admin/anomalies/analyze?month=${encodeURIComponent(month)}`,
+        { method: "POST" },
+      );
+      await readApiResponse(response);
+      await loadAnomalies();
+    } catch (error) {
+      alert(error.message || "Analisis gagal dijalankan.");
+    } finally {
+      button.disabled = false;
       spinner.classList.add("d-none");
-
-      // Setelah "selesai", muat data dari database
-      loadAnomalies();
-      alert("Data berhasil dimuat dari database!");
-    }, 1500);
+    }
   }
 
-  // Muat data saat halaman pertama kali dibuka
-  document.addEventListener("DOMContentLoaded", loadAnomalies);
+  async function approveAnomalyAction(event) {
+    event.preventDefault();
+    const note = document.getElementById("anomalyActionNote");
+    note.value = note.value.trim();
+    if (!note.value) {
+      note.classList.add("is-invalid");
+      note.focus();
+      return;
+    }
+    note.classList.remove("is-invalid");
+    const button = document.getElementById("anomalyActionApprove");
+    button.disabled = true;
+    try {
+      const month = selectedAnomaly.month;
+      const response = await fetch(
+        `/api/v1/admin/anomalies/${encodeURIComponent(selectedAnomaly.id)}/action?month=${encodeURIComponent(month)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ catatan: note.value }),
+        },
+      );
+      await readApiResponse(response);
+      actionModal.hide();
+      note.value = "";
+      await loadAnomalies();
+    } catch (error) {
+      alert(error.message || "Gagal menyimpan tindak lanjut.");
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  document.getElementById("btnRunAnalysis").addEventListener("click", runAnalysis);
+  document.getElementById("btnExportAnalysis").addEventListener("click", () => {
+    const month = document.getElementById("analysisMonth").value;
+    if (!month) {
+      alert("Pilih bulan analisis terlebih dahulu.");
+      return;
+    }
+    window.location.href = `/api/v1/admin/anomalies/export?month=${encodeURIComponent(month)}`;
+  });
+  document.getElementById("analysisMonth").addEventListener("change", loadAnomalies);
+  document.getElementById("anomalySearch").addEventListener("input", () => {
+    anomalyPage = 1;
+    renderAnomalies();
+  });
+  document.getElementById("anomalyPrevious").addEventListener("click", () => {
+    if (anomalyPage > 1) {
+      anomalyPage -= 1;
+      renderAnomalies();
+    }
+  });
+  document.getElementById("anomalyNext").addEventListener("click", () => {
+    if (anomalyPage < Math.ceil(visibleAnomalies().length / anomalyPageSize)) {
+      anomalyPage += 1;
+      renderAnomalies();
+    }
+  });
+  document.getElementById("anomaly-table-body").addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-action-visitor]");
+    if (!button) return;
+    selectedAnomaly = {
+      id: button.dataset.actionVisitor,
+      month: button.dataset.actionMonth,
+    };
+    selectedAnomaly.securityNote = button.dataset.securityNote || "";
+    selectedAnomaly.securityBy = button.dataset.securityBy || "";
+    selectedAnomaly.securityAt = button.dataset.securityAt || "";
+    selectedAnomaly.securityVisit = button.dataset.securityVisit || "";
+    document.getElementById("anomalyActionVisitor").textContent =
+      `Pengunjung: ${button.dataset.actionName}`;
+    const securityReport = document.getElementById("securityEntryReport");
+    securityReport.classList.toggle("d-none", !selectedAnomaly.securityNote);
+    document.getElementById("securityEntryMeta").textContent = [
+      selectedAnomaly.securityBy,
+      selectedAnomaly.securityAt,
+      selectedAnomaly.securityVisit
+        ? `ID kunjungan ${selectedAnomaly.securityVisit}`
+        : "",
+    ].filter(Boolean).join(" · ");
+    document.getElementById("securityEntryNote").textContent =
+      selectedAnomaly.securityNote;
+    document.getElementById("anomalyActionNote").value = "";
+    document.getElementById("anomalyActionNote").classList.remove("is-invalid");
+    actionModal.show();
+  });
+  document.getElementById("anomalyActionForm").addEventListener("submit", approveAnomalyAction);
+  document.getElementById("anomalyActionNote").addEventListener("input", (event) => {
+    if (event.target.value.trim()) event.target.classList.remove("is-invalid");
+  });
+
+  document.addEventListener("DOMContentLoaded", () => {
+    const currentMonth = new Date();
+    document.getElementById("analysisMonth").value = [
+      currentMonth.getFullYear(),
+      String(currentMonth.getMonth() + 1).padStart(2, "0"),
+    ].join("-");
+    actionModal = new bootstrap.Modal(document.getElementById("anomalyActionModal"));
+    loadAnomalies();
+  });
 </script>
 {% endblock %}

@@ -1,29 +1,146 @@
 import csv
-from datetime import date
+import math
+import re
+import secrets
+import uuid
+import zipfile
+from datetime import date, datetime, timezone, timedelta
 from io import BytesIO, StringIO
+from numbers import Real
+import random
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+import pandas as pd
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from openpyxl.utils.exceptions import InvalidFileException
 from pydantic import BaseModel
 from starlette.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy import func, desc
-from datetime import datetime, timezone, timedelta
 from app.core.database import get_db
 from app.models.visit import Visit, VisitDestination
 from app.models.log import ActivityLog
 from app.models.anomaly import AnomalyResult
+from app.models.anomaly_action import AnomalyAction
 from app.models.visitor import Visitor, Pos, Vehicle
 from sqlalchemy.orm import selectinload
 from app.core.dependencies import get_current_admin
 from app.models.user import User
+from app.services.anomaly_service import calculate_monthly_anomalies
 
 router = APIRouter()
+
+_VISITOR_EXPORT_HEADERS = (
+    "Nama",
+    "Telepon",
+    "Alamat / PT",
+    "Barcode",
+    "Tipe Kunjungan",
+    "Status",
+    "Kendaraan",
+    "Waktu Daftar (WIB)",
+    "Waktu Masuk (Telah Divalidasi)",
+    "Waktu Keluar Area Komplek",
+    "Jumlah Lokasi Pos Tujuan",
+)
+_VISIT_TYPE_NAMES = {
+    "tamu umum": "Tamu Umum",
+    "supplier": "Supplier",
+    "vendor": "Vendor",
+    "kedinasan": "Kedinasan",
+    "lainnya": "Lainnya",
+}
+_IMPORT_TIMEZONE = timezone(timedelta(hours=7))
 
 
 class ExpiredVisitResolution(BaseModel):
     status: str
     catatan: str
+
+
+class AnomalyActionRequest(BaseModel):
+    catatan: str
+
+
+def _import_text(value) -> str:
+    if value is None:
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    text = str(value).strip()
+    if re.fullmatch(r"\d+\.0", text):
+        return text[:-2]
+    return "" if text == "-" else text
+
+
+def _parse_import_datetime(value, required: bool = False) -> datetime | None:
+    text = _import_text(value)
+    if not text:
+        if required:
+            raise ValueError("Waktu Masuk (Telah Divalidasi) wajib diisi.")
+        return None
+
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, date):
+        parsed = datetime.combine(value, datetime.min.time())
+    elif isinstance(value, Real) and not isinstance(value, bool):
+        try:
+            parsed = datetime(1899, 12, 30) + timedelta(days=float(value))
+        except (OverflowError, ValueError) as error:
+            raise ValueError(f"Format tanggal tidak valid: {text}") from error
+    else:
+        iso_date = re.match(r"^\d{4}-\d{1,2}-\d{1,2}(?:$|[ T])", text)
+        converted = pd.to_datetime(
+            text,
+            errors="coerce",
+            dayfirst=not bool(iso_date),
+        )
+        if pd.isna(converted):
+            raise ValueError(f"Format tanggal tidak valid: {text}")
+        parsed = converted.to_pydatetime()
+
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=_IMPORT_TIMEZONE)
+    return parsed.astimezone(timezone.utc)
+
+
+def _parse_import_vehicle(value) -> tuple[str | None, str | None]:
+    text = _import_text(value)
+    if not text:
+        return None, None
+
+    parenthesized = re.fullmatch(r"(.*?)\s*\((.*?)\)\s*", text)
+    if parenthesized:
+        vehicle_type, plate = parenthesized.groups()
+    elif " - " in text:
+        vehicle_type, plate = text.rsplit(" - ", 1)
+    else:
+        vehicle_type, plate = text, ""
+
+    vehicle_type = vehicle_type.strip() or None
+    plate = plate.strip() or None
+    return vehicle_type, plate
+
+
+# def _new_import_qr() -> str:
+#     token = "".join(
+#         secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(4)
+#     )
+#     return f"ADR-{datetime.now(timezone.utc):%Y%m%d}-{token}"
+
+def _new_import_qr() -> str:
+        characters = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789" 
+        random_str = ''.join(random.choices(characters, k=6))
+        return f"ADR-{random_str}"
+
+
+def _chunks(values: list, size: int = 500):
+    for start in range(0, len(values), size):
+        yield values[start : start + size]
 
 
 def _is_expired(created_at: datetime) -> bool:
@@ -103,6 +220,9 @@ def _visitor_export_values(visit: Visit, visitor: Visitor, vehicle: Vehicle | No
         if vehicle
         else "",
         to_wib(visit.created_at),
+        to_wib(visit.check_in_time),
+        to_wib(visit.check_out_time),
+        len(visit.tujuan or []),
     ]
 
 
@@ -376,16 +496,7 @@ async def export_visitors(
 ):
     bounds = _visitor_date_bounds(period, date_filter, month_filter)
     rows = (await db.execute(_visitor_query(search, bounds).order_by(desc(Visit.created_at)))).all()
-    headers = [
-        "Nama",
-        "Telepon",
-        "Alamat / PT",
-        "Barcode",
-        "Tipe Kunjungan",
-        "Status",
-        "Kendaraan",
-        "Waktu Daftar (WIB)",
-    ]
+    headers = _VISITOR_EXPORT_HEADERS
     values = [_visitor_export_values(visit, visitor, vehicle) for visit, visitor, vehicle in rows]
     values = [
         [
@@ -440,6 +551,9 @@ async def export_visitors(
         "F": 20,
         "G": 28,
         "H": 22,
+        "I": 30,
+        "J": 30,
+        "K": 26,
     }.items():
         worksheet.column_dimensions[column].width = width
 
@@ -450,6 +564,421 @@ async def export_visitors(
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="{filename}.xlsx"'},
     )
+
+
+@router.get("/visitors/import-template")
+async def download_visitor_import_template(
+    admin: User = Depends(get_current_admin),
+):
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    workbook = Workbook()
+    worksheet = workbook.active
+    worksheet.title = "Pengunjung"
+    worksheet.append(_VISITOR_EXPORT_HEADERS)
+    for cell in worksheet[1]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="1769AA")
+        cell.alignment = Alignment(horizontal="center")
+    worksheet.freeze_panes = "A2"
+    worksheet.auto_filter.ref = worksheet.dimensions
+    for column, width in {
+        "A": 28,
+        "B": 18,
+        "C": 34,
+        "D": 18,
+        "E": 20,
+        "F": 20,
+        "G": 28,
+        "H": 22,
+        "I": 30,
+        "J": 30,
+        "K": 26,
+    }.items():
+        worksheet.column_dimensions[column].width = width
+    output = BytesIO()
+    workbook.save(output)
+    return Response(
+        content=output.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": 'attachment; filename="template-import-pengunjung.xlsx"'
+        },
+    )
+
+
+@router.post("/visitors/import")
+async def import_visitors(
+    file: UploadFile = File(...),
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    extension = (file.filename or "").rsplit(".", 1)[-1].lower()
+    if extension not in {"xlsx", "csv"}:
+        raise HTTPException(status_code=400, detail="File harus berformat .xlsx atau .csv.")
+
+    contents = await file.read()
+    if not contents:
+        raise HTTPException(status_code=400, detail="File yang diunggah kosong.")
+
+    try:
+        if extension == "xlsx":
+            frame = pd.read_excel(
+                BytesIO(contents),
+                dtype=object,
+                keep_default_na=False,
+                engine="openpyxl",
+            )
+        else:
+            try:
+                frame = pd.read_csv(
+                    BytesIO(contents),
+                    dtype=object,
+                    keep_default_na=False,
+                    encoding="utf-8-sig",
+                )
+            except UnicodeDecodeError:
+                frame = pd.read_csv(
+                    BytesIO(contents),
+                    dtype=object,
+                    keep_default_na=False,
+                    encoding="cp1252",
+                )
+    except (
+        InvalidFileException,
+        OSError,
+        UnicodeDecodeError,
+        ValueError,
+        zipfile.BadZipFile,
+        pd.errors.ParserError,
+    ) as error:
+        raise HTTPException(status_code=400, detail="Format file tidak dapat dibaca.") from error
+
+    frame.columns = [str(column).strip() for column in frame.columns]
+    required_headers = {"Nama", "Waktu Masuk (Telah Divalidasi)"}
+    missing_headers = required_headers.difference(frame.columns)
+    if missing_headers:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Header wajib tidak ditemukan: "
+                + ", ".join(sorted(missing_headers))
+                + ". Gunakan template import pengunjung."
+            ),
+        )
+
+    skipped = 0
+    errors = []
+    records = []
+    seen_barcodes = set()
+
+    for row_number, (_, row) in enumerate(frame.iterrows(), start=2):
+        values = {header: row.get(header, "") for header in _VISITOR_EXPORT_HEADERS}
+        if not any(_import_text(value) for value in values.values()):
+            skipped += 1
+            errors.append(f"Baris {row_number}: baris kosong dilewati.")
+            continue
+
+        try:
+            name = _import_text(values["Nama"])
+            if not name:
+                raise ValueError("Nama wajib diisi.")
+
+            check_in_time = _parse_import_datetime(
+                values["Waktu Masuk (Telah Divalidasi)"],
+                required=True,
+            )
+            check_out_time = _parse_import_datetime(
+                values["Waktu Keluar Area Komplek"]
+            )
+            created_at = _parse_import_datetime(values["Waktu Daftar (WIB)"])
+
+            visit_type_input = _import_text(values["Tipe Kunjungan"]) or "Tamu Umum"
+            visit_type = _VISIT_TYPE_NAMES.get(visit_type_input.casefold())
+            if visit_type is None:
+                raise ValueError(
+                    "Tipe Kunjungan harus Tamu Umum, Supplier, Vendor, Kedinasan, atau Lainnya."
+                )
+
+            if visit_type == "Lainnya":
+                destination_count = 0
+            else:
+                count_input = _import_text(values["Jumlah Lokasi Pos Tujuan"])
+                if not count_input:
+                    destination_count = 1
+                else:
+                    try:
+                        numeric_count = float(count_input)
+                    except ValueError as error:
+                        raise ValueError("Jumlah Lokasi Pos Tujuan harus berupa bilangan bulat.") from error
+                    if (
+                        not math.isfinite(numeric_count)
+                        or not numeric_count.is_integer()
+                        or numeric_count < 0
+                    ):
+                        raise ValueError("Jumlah Lokasi Pos Tujuan harus berupa bilangan bulat non-negatif.")
+                    destination_count = int(numeric_count)
+
+            barcode = _import_text(values["Barcode"])
+            if barcode and barcode in seen_barcodes:
+                raise ValueError("Barcode duplikat di dalam file.")
+            if barcode:
+                seen_barcodes.add(barcode)
+
+            vehicle_type, plate = _parse_import_vehicle(values["Kendaraan"])
+            records.append(
+                {
+                    "line": row_number,
+                    "nama": name,
+                    "telepon": _import_text(values["Telepon"]) or None,
+                    "alamat": _import_text(values["Alamat / PT"]) or None,
+                    "barcode": barcode or None,
+                    "tipe_kunjungan": visit_type,
+                    "status": _import_text(values["Status"]) or "DALAM_KUNJUNGAN",
+                    "vehicle_type": vehicle_type,
+                    "plate": plate,
+                    "destination_pos_name": _import_text(
+                        row.get("Tujuan Kunjungan", "")
+                    ),
+                    "created_at": created_at,
+                    "check_in_time": check_in_time,
+                    "check_out_time": check_out_time,
+                    "destination_count": destination_count,
+                }
+            )
+        except ValueError as error:
+            skipped += 1
+            errors.append(f"Baris {row_number}: {error}")
+
+    if not records:
+        return {
+            "imported": 0,
+            "skipped": skipped,
+            "errors": errors[:20],
+            "message": f"Import selesai: 0 baris berhasil, {skipped} baris dilewati.",
+        }
+
+    try:
+        pos_result = await db.execute(select(Pos).order_by(Pos.id_pos))
+        available_positions = pos_result.scalars().all()
+        default_pos = available_positions[0] if available_positions else None
+        positions_by_name = {
+            position.nama_pos.strip().casefold(): position
+            for position in available_positions
+        }
+        if default_pos is None:
+            retained_records = []
+            for record in records:
+                if record["destination_count"]:
+                    skipped += 1
+                    errors.append(
+                        f"Baris {record['line']}: tidak ada Pos master untuk membuat tujuan kunjungan."
+                    )
+                else:
+                    retained_records.append(record)
+            records = retained_records
+        else:
+            for record in records:
+                record["destination_pos"] = positions_by_name.get(
+                    record["destination_pos_name"].casefold(),
+                    default_pos,
+                )
+
+        supplied_barcodes = [record["barcode"] for record in records if record["barcode"]]
+        existing_barcodes = set()
+        for barcode_batch in _chunks(supplied_barcodes):
+            result = await db.execute(
+                select(Visit.kode_qr).where(Visit.kode_qr.in_(barcode_batch))
+            )
+            existing_barcodes.update(result.scalars().all())
+
+        retained_records = []
+        for record in records:
+            if record["barcode"] and record["barcode"] in existing_barcodes:
+                skipped += 1
+                errors.append(f"Baris {record['line']}: Barcode sudah digunakan.")
+            else:
+                retained_records.append(record)
+        records = retained_records
+
+        used_barcodes = existing_barcodes | {
+            record["barcode"] for record in records if record["barcode"]
+        }
+        for record in records:
+            if record["barcode"]:
+                continue
+            generated_barcode = _new_import_qr()
+            while generated_barcode in used_barcodes:
+                generated_barcode = _new_import_qr()
+            record["barcode"] = generated_barcode
+            record["generated_barcode"] = True
+            used_barcodes.add(generated_barcode)
+
+        while records:
+            generated_barcodes = [
+                record["barcode"]
+                for record in records
+                if record.get("generated_barcode")
+            ]
+            existing_generated = set()
+            for barcode_batch in _chunks(generated_barcodes):
+                result = await db.execute(
+                    select(Visit.kode_qr).where(Visit.kode_qr.in_(barcode_batch))
+                )
+                existing_generated.update(result.scalars().all())
+            if not existing_generated:
+                break
+
+            for record in records:
+                if (
+                    record.get("generated_barcode")
+                    and record["barcode"] in existing_generated
+                ):
+                    used_barcodes.add(record["barcode"])
+                    generated_barcode = _new_import_qr()
+                    while generated_barcode in used_barcodes:
+                        generated_barcode = _new_import_qr()
+                    record["barcode"] = generated_barcode
+                    used_barcodes.add(generated_barcode)
+
+        if not records:
+            await db.rollback()
+            return {
+                "imported": 0,
+                "skipped": skipped,
+                "errors": errors[:20],
+                "message": f"Import selesai: 0 baris berhasil, {skipped} baris dilewati.",
+            }
+
+        visitor_names = sorted({record["nama"] for record in records})
+        existing_visitors = []
+        for name_batch in _chunks(visitor_names):
+            result = await db.execute(
+                select(Visitor).where(Visitor.nama.in_(name_batch))
+            )
+            existing_visitors.extend(result.scalars().all())
+        visitor_by_key = {}
+        for visitor in existing_visitors:
+            key = (visitor.nama.strip(), _import_text(visitor.telepon))
+            visitor_by_key.setdefault(key, visitor)
+
+        new_visitors = []
+        for record in records:
+            key = (record["nama"], record["telepon"] or "")
+            if key not in visitor_by_key:
+                visitor = Visitor(
+                    nama=record["nama"],
+                    telepon=record["telepon"],
+                    alamat=record["alamat"],
+                )
+                visitor_by_key[key] = visitor
+                new_visitors.append(visitor)
+            elif record["alamat"] and not visitor_by_key[key].alamat:
+                visitor_by_key[key].alamat = record["alamat"]
+        if new_visitors:
+            db.add_all(new_visitors)
+            await db.flush()
+
+        plates = sorted({record["plate"] for record in records if record["plate"]})
+        existing_vehicles = []
+        for plate_batch in _chunks(plates):
+            result = await db.execute(
+                select(Vehicle).where(Vehicle.nomor_polisi.in_(plate_batch))
+            )
+            existing_vehicles.extend(result.scalars().all())
+        vehicle_by_plate = {
+            vehicle.nomor_polisi: vehicle
+            for vehicle in existing_vehicles
+            if vehicle.nomor_polisi
+        }
+        vehicle_by_type_without_plate = {}
+        if any(record["vehicle_type"] and not record["plate"] for record in records):
+            result = await db.execute(
+                select(Vehicle)
+                .where(Vehicle.nomor_polisi.is_(None))
+                .order_by(Vehicle.id_kendaraan)
+            )
+            for vehicle in result.scalars().all():
+                if vehicle.jenis_kendaraan:
+                    vehicle_by_type_without_plate.setdefault(
+                        vehicle.jenis_kendaraan.casefold(), vehicle
+                    )
+
+        new_vehicles = []
+        for record in records:
+            record["vehicle"] = None
+            if record["plate"]:
+                vehicle = vehicle_by_plate.get(record["plate"])
+                if vehicle is None:
+                    vehicle = Vehicle(
+                        nomor_polisi=record["plate"],
+                        jenis_kendaraan=record["vehicle_type"],
+                    )
+                    vehicle_by_plate[record["plate"]] = vehicle
+                    new_vehicles.append(vehicle)
+                elif record["vehicle_type"] and not vehicle.jenis_kendaraan:
+                    vehicle.jenis_kendaraan = record["vehicle_type"]
+                record["vehicle"] = vehicle
+            elif record["vehicle_type"]:
+                vehicle_key = record["vehicle_type"].casefold()
+                vehicle = vehicle_by_type_without_plate.get(vehicle_key)
+                if vehicle is None:
+                    vehicle = Vehicle(jenis_kendaraan=record["vehicle_type"])
+                    vehicle_by_type_without_plate[vehicle_key] = vehicle
+                    new_vehicles.append(vehicle)
+                record["vehicle"] = vehicle
+        if new_vehicles:
+            db.add_all(new_vehicles)
+            await db.flush()
+
+        visits = []
+        destinations = []
+        for record in records:
+            visit_id = f"VIS-IMP-{uuid.uuid4().hex[:16].upper()}"
+            visit = Visit(
+                id_kunjungan=visit_id,
+                id_pengunjung=visitor_by_key[
+                    (record["nama"], record["telepon"] or "")
+                ].id_pengunjung,
+                id_kendaraan=(
+                    record["vehicle"].id_kendaraan if record["vehicle"] else None
+                ),
+                tipe_kunjungan=record["tipe_kunjungan"],
+                status=record["status"],
+                kode_qr=record["barcode"],
+                jumlah_pengunjung=1,
+                created_at=record["created_at"],
+                check_in_time=record["check_in_time"],
+                check_out_time=record["check_out_time"],
+            )
+            visits.append(visit)
+            if record["destination_count"]:
+                destinations.extend(
+                    VisitDestination(
+                        id_kunjungan=visit_id,
+                        id_pos=record["destination_pos"].id_pos,
+                        status="MENUNGGU",
+                    )
+                    for _ in range(record["destination_count"])
+                )
+
+        db.add_all(visits)
+        await db.flush()
+        if destinations:
+            db.add_all(destinations)
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
+
+    imported = len(records)
+    return {
+        "imported": imported,
+        "skipped": skipped,
+        "errors": errors[:20],
+        "message": f"Import selesai: {imported} baris berhasil, {skipped} baris dilewati.",
+    }
 
 
 @router.post("/visitors/{visit_id}/resolve-expired")
@@ -494,26 +1023,297 @@ async def resolve_expired_visit(
 # 4. ENDPOINT HASIL ANOMALI (Untuk halaman Deteksi Anomali)
 # ==========================================
 @router.get("/anomalies")
-async def get_anomalies(month: str, db: AsyncSession = Depends(get_db)):
-    stmt = (
-        select(AnomalyResult, Visit, Visitor)
-        .join(Visit, AnomalyResult.id_kunjungan == Visit.id_kunjungan)
-        .join(Visitor, Visit.id_pengunjung == Visitor.id_pengunjung)
-        .where(AnomalyResult.analysis_month == month)
-        .order_by(AnomalyResult.anomaly_score.asc()) # Skor terendah (paling anomali) di atas
+async def get_anomalies(
+    month: str,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    selected_month = await _get_month_anomalies(month, db)
+    pending_reviews = await _get_pending_security_anomalies(db)
+    rows_by_period = {
+        (item["identitas_pengunjung"], item["periode_bulan"]): item
+        for item in selected_month
+    }
+    for item in pending_reviews:
+        rows_by_period[(item["identitas_pengunjung"], item["periode_bulan"])] = item
+    return sorted(
+        rows_by_period.values(),
+        key=lambda item: (
+            item["status"] != "Anomali",
+            -item["skor_anomali"],
+            item["nama"],
+            item["periode_bulan"],
+        ),
     )
-    result = await db.execute(stmt)
-    rows = result.all()
+
+
+async def _get_month_anomalies(month: str, db: AsyncSession) -> list[dict]:
+    try:
+        calculated = await calculate_monthly_anomalies(month, db)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    visitor_ids = [item["identitas_pengunjung"] for item in calculated]
+    actions = {}
+    if visitor_ids:
+        action_rows = await db.execute(
+            select(AnomalyAction).where(
+                AnomalyAction.periode_bulan == month,
+                AnomalyAction.identitas_pengunjung.in_(visitor_ids),
+            )
+        )
+        actions = {
+            action.identitas_pengunjung: action
+            for action in action_rows.scalars().all()
+        }
 
     data = []
-    for anomaly, visit, visitor in rows:
-        data.append({
-            "kode": visit.kode_qr,
-            "nama": visitor.nama,
-            "skor": round(anomaly.anomaly_score, 2),
-            "is_anomaly": anomaly.is_anomaly
-        })
+    for item in calculated:
+        action = actions.get(item["identitas_pengunjung"])
+        approved = action is not None and action.status_teguran == "Sudah ditegur"
+        status = "Normal" if approved else item["status"]
+        details = item["detail_kunjungan"]
+        data.append(
+            {
+                # Kunci lama dipertahankan agar klien lama tetap kompatibel.
+                "kode": item["kode_qr"],
+                "skor": item["skor_anomali"],
+                "is_anomaly": status == "Anomali",
+                "kode_qr": item["kode_qr"],
+                "nama": item["nama"],
+                "nomor_telepon": item["nomor_telepon"],
+                "frekuensi": item["frekuensi"],
+                "skor_anomali": item["skor_anomali"],
+                "status": status,
+                "keterangan": item["keterangan"] if status == "Anomali" else "-",
+                "status_teguran": (
+                    action.status_teguran if action else "Belum ditegur"
+                ),
+                "catatan_teguran": action.catatan if approved else "",
+                "ditindak_oleh": action.ditindak_oleh if approved else "",
+                "catatan_security": action.catatan_security if action else "",
+                "security_by": action.security_by if action else "",
+                "security_visit_id": action.security_visit_id if action else "",
+                "security_at": (
+                    to_wib(action.security_at) if action and action.security_at else ""
+                ),
+                "identitas_pengunjung": item["identitas_pengunjung"],
+                "periode_bulan": month,
+                "nilai_kriteria": item["kriteria"],
+                "detail_kunjungan": details,
+            }
+        )
+    data.sort(
+        key=lambda item: (
+            item["status"] != "Anomali",
+            -item["skor_anomali"],
+            item["nama"],
+        )
+    )
     return data
+
+
+async def _get_pending_security_anomalies(db: AsyncSession) -> list[dict]:
+    result = await db.execute(
+        select(
+            AnomalyAction.identitas_pengunjung,
+            AnomalyAction.periode_bulan,
+        ).where(AnomalyAction.status_teguran == "Menunggu persetujuan")
+    )
+    pending_pairs = result.all()
+    visitors_by_month: dict[str, set[int]] = {}
+    for visitor_id, month in pending_pairs:
+        visitors_by_month.setdefault(month, set()).add(visitor_id)
+
+    pending = []
+    for month, visitor_ids in visitors_by_month.items():
+        rows = await _get_month_anomalies(month, db)
+        pending.extend(
+            item
+            for item in rows
+            if item["identitas_pengunjung"] in visitor_ids
+            and item["status_teguran"] == "Menunggu persetujuan"
+        )
+    return pending
+
+
+@router.post("/anomalies/analyze")
+async def analyze_anomalies(
+    month: str,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    data = await _get_month_anomalies(month, db)
+    return {
+        "month": month,
+        "total_pengunjung": len(data),
+        "total_anomali": sum(item["is_anomaly"] for item in data),
+    }
+
+
+@router.post("/anomalies/{visitor_id}/action")
+async def record_anomaly_action(
+    visitor_id: int,
+    month: str,
+    data: AnomalyActionRequest,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    note = data.catatan.strip()
+    if not note:
+        raise HTTPException(status_code=400, detail="Catatan tindak lanjut wajib diisi.")
+
+    rows = await _get_month_anomalies(month, db)
+    target = next(
+        (item for item in rows if item["identitas_pengunjung"] == visitor_id),
+        None,
+    )
+    if target is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Pengunjung tidak memiliki kunjungan tervalidasi pada bulan tersebut.",
+        )
+
+    result = await db.execute(
+        select(AnomalyAction).where(
+            AnomalyAction.identitas_pengunjung == visitor_id,
+            AnomalyAction.periode_bulan == month,
+        )
+    )
+    action = result.scalars().first()
+    if action is None:
+        action = AnomalyAction(
+            identitas_pengunjung=visitor_id,
+            periode_bulan=month,
+            skor_ki=target["skor_anomali"],
+            status_teguran="Sudah ditegur",
+            catatan=note,
+            actor_role=admin.peran,
+            ditindak_oleh=admin.nama,
+        )
+        db.add(action)
+    else:
+        action.skor_ki = target["skor_anomali"]
+        action.status_teguran = "Sudah ditegur"
+        action.catatan = note
+        action.actor_role = admin.peran
+        action.ditindak_oleh = admin.nama
+
+    await db.commit()
+    return {
+        "identitas_pengunjung": visitor_id,
+        "periode_bulan": month,
+        "skor_ki": target["skor_anomali"],
+        "status_teguran": "Sudah ditegur",
+        "catatan_teguran": note,
+        "ditindak_oleh": admin.nama,
+        "status": "Normal",
+    }
+
+
+@router.get("/anomalies/export")
+async def export_anomalies(
+    month: str,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    data = await _get_month_anomalies(month, db)
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    workbook = Workbook()
+    worksheet = workbook.active
+    worksheet.title = "Deteksi ARAS"
+    headers = [
+        "Kode QR",
+        "Nama",
+        "Nomor Telepon",
+        "Frekuensi",
+        "C1 Jenis Tamu",
+        "C2 Waktu Kedatangan",
+        "C3 Frekuensi Skor",
+        "C4 Durasi Kunjungan",
+        "C5 Jumlah Lokasi",
+        "Skor Ki",
+        "Status",
+        "Keterangan",
+        "Status Teguran",
+        "Catatan Teguran",
+        "Ditindak Oleh",
+        "Detail Kunjungan",
+    ]
+    worksheet.append(headers)
+    for cell in worksheet[1]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="1769AA")
+        cell.alignment = Alignment(horizontal="center")
+
+    for item in data:
+        kriteria = item["nilai_kriteria"]
+        detail = " | ".join(
+            (
+                f'{visit["kode_qr"]}: {visit["tipe_kunjungan"] or "-"}, '
+                f'masuk {visit["waktu_masuk"]}, keluar {visit["waktu_keluar"]}, '
+                f'{visit["jumlah_lokasi"]} lokasi'
+            )
+            for visit in item["detail_kunjungan"]
+        )
+        row = [
+            item["kode_qr"],
+            item["nama"],
+            item["nomor_telepon"],
+            item["frekuensi"],
+            kriteria["C1"],
+            kriteria["C2"],
+            kriteria["C3"],
+            kriteria["C4"],
+            kriteria["C5"],
+            item["skor_anomali"],
+            item["status"],
+            item["keterangan"],
+            item["status_teguran"],
+            item["catatan_teguran"],
+            item["ditindak_oleh"],
+            detail,
+        ]
+        worksheet.append(
+            [
+                f"'{value}"
+                if isinstance(value, str) and value.startswith(("=", "+", "-", "@"))
+                else value
+                for value in row
+            ]
+        )
+
+    worksheet.freeze_panes = "A2"
+    worksheet.auto_filter.ref = worksheet.dimensions
+    for column, width in {
+        "A": 18,
+        "B": 28,
+        "C": 20,
+        "D": 14,
+        "E": 18,
+        "F": 22,
+        "G": 18,
+        "H": 20,
+        "I": 18,
+        "J": 12,
+        "K": 16,
+        "L": 36,
+        "M": 20,
+        "N": 40,
+        "O": 24,
+        "P": 80,
+    }.items():
+        worksheet.column_dimensions[column].width = width
+
+    output = BytesIO()
+    workbook.save(output)
+    return Response(
+        content=output.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="deteksi-aras-{month}.xlsx"'},
+    )
 
 
 

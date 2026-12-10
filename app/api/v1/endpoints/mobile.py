@@ -2,7 +2,7 @@ from datetime import datetime, time, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -11,10 +11,12 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.dependencies import get_current_user
 from app.models.log import ActivityLog
+from app.models.anomaly_action import AnomalyAction
 from app.models.user import User
 from app.models.visit import Visit, VisitDestination
 from app.models.visitor import Pos, Vehicle, Visitor
 from app.api.v1.endpoints.scan import check_expiration
+from app.services.anomaly_service import calculate_monthly_anomalies, month_bounds
 
 router = APIRouter()
 WIB = timezone(timedelta(hours=7))
@@ -29,6 +31,13 @@ class StatusRequest(BarcodeRequest):
     action: str
     destination_id: Optional[int] = None
     alasan_selesai: Optional[str] = None
+    anomaly_month: Optional[str] = Field(
+        default=None,
+        min_length=7,
+        max_length=7,
+        pattern=r"^\d{4}-\d{2}$",
+    )
+    catatan_security: Optional[str] = Field(default=None, max_length=1000)
 
 
 def _require_security_pos(user: User) -> int:
@@ -72,6 +81,64 @@ def _mobile_status(status: str) -> str:
 
 def _destination_status(destination: VisitDestination) -> str:
     return (destination.status or "").upper()
+
+
+async def _visitor_anomaly_for_month(
+    visitor_id: int,
+    month: str,
+    db: AsyncSession,
+):
+    calculated = await calculate_monthly_anomalies(month, db)
+    visitor_anomaly = next(
+        (
+            item
+            for item in calculated
+            if item["identitas_pengunjung"] == visitor_id
+            and item["status"] == "Anomali"
+        ),
+        None,
+    )
+    if visitor_anomaly is None:
+        return None
+
+    action_result = await db.execute(
+        select(AnomalyAction).where(
+            AnomalyAction.identitas_pengunjung == visitor_id,
+            AnomalyAction.periode_bulan == month,
+        )
+    )
+    action = action_result.scalars().first()
+    if action is not None and action.status_teguran == "Sudah ditegur":
+        return None
+
+    return {
+        "bulan": month,
+        "alasan": visitor_anomaly["keterangan"],
+        "skor": visitor_anomaly["skor_anomali"],
+        "status_teguran": action.status_teguran if action else "Belum ditegur",
+        "catatan_security": action.catatan_security if action else "",
+        "security_by": action.security_by if action else "",
+    }
+
+
+async def _visitor_anomaly(visitor_id: int, db: AsyncSession):
+    result = await db.execute(
+        select(Visit.check_in_time).where(
+            Visit.id_pengunjung == visitor_id,
+            Visit.check_in_time.is_not(None),
+        )
+    )
+    months = set()
+    for check_in_time in result.scalars().all():
+        if check_in_time.tzinfo is None:
+            check_in_time = check_in_time.replace(tzinfo=timezone.utc)
+        months.add(check_in_time.astimezone(WIB).strftime("%Y-%m"))
+
+    for month in sorted(months, reverse=True):
+        anomaly = await _visitor_anomaly_for_month(visitor_id, month, db)
+        if anomaly is not None:
+            return anomaly
+    return None
 
 
 def _visitor_payload(visit: Visit, visitor: Visitor, vehicle: Optional[Vehicle], pos_names):
@@ -149,6 +216,29 @@ async def get_positions(db: AsyncSession = Depends(get_db)):
     }
 
 
+@router.get("/anomalies/{barcode}")
+async def get_mobile_visitor_anomaly(
+    barcode: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    pos_id = _require_security_pos(user)
+    if pos_id != MAIN_POS_ID:
+        raise HTTPException(
+            status_code=403,
+            detail="Pemeriksaan anomali hanya tersedia di Pos 1.",
+        )
+    row = await _load_visit(db, barcode.strip())
+    if not row:
+        raise HTTPException(status_code=404, detail="Pengunjung tidak ditemukan")
+    visit, visitor, _ = row
+    return {
+        "status": "success",
+        "data": await _visitor_anomaly(visitor.id_pengunjung, db),
+        "id_kunjungan": visit.id_kunjungan,
+    }
+
+
 @router.get("/visitors")
 async def get_today_visitors(
     user: User = Depends(get_current_user),
@@ -198,6 +288,11 @@ async def preview_mobile_scan(
         raise HTTPException(status_code=404, detail="Pengunjung tidak ditemukan")
     visit, visitor, vehicle = row
     names = await _pos_names(db, visit.tujuan)
+    anomaly = (
+        await _visitor_anomaly(visitor.id_pengunjung, db)
+        if pos_id == MAIN_POS_ID
+        else None
+    )
     now = datetime.now(WIB)
     try:
         check_expiration(visit.created_at)
@@ -292,9 +387,11 @@ async def preview_mobile_scan(
 
     _add_log(db, visit, user, pos_id, "SCAN_BARCODE", "SUKSES", "Barcode dipindai.")
     await db.commit()
+    payload = _visitor_payload(visit, visitor, vehicle, names)
+    payload["anomali"] = anomaly
     return {
         "status": "success",
-        "data": _visitor_payload(visit, visitor, vehicle, names),
+        "data": payload,
     }
 
 
@@ -316,17 +413,93 @@ async def update_mobile_status(
 
     try:
         check_expiration(visit.created_at)
-        if action in {"checkin_main", "tolak_main"}:
+        if action in {"checkin_main", "checkin_anomaly_main", "tolak_main"}:
             if not main_post or visit.status != "DRAFT":
                 raise HTTPException(status_code=409, detail="Kunjungan tidak dapat diproses di Pos 1")
-            visit.status = "DALAM_KUNJUNGAN" if action == "checkin_main" else "DITOLAK"
-            visit.check_in_time = now
-            log_action = "GERBANG_IN_TERIMA" if action == "checkin_main" else "GERBANG_IN_TOLAK"
-            if action == "tolak_main":
+
+            if action == "checkin_main":
+                anomaly = await _visitor_anomaly(visit.id_pengunjung, db)
+                if anomaly is not None:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "Pengunjung berstatus anomali dari bulan "
+                            f"{anomaly['bulan']}. Gunakan persetujuan masuk anomali."
+                        ),
+                    )
+
+                visit.status = "DALAM_KUNJUNGAN"
+                visit.check_in_time = now
+                log_action = "GERBANG_IN_TERIMA"
+                detail = "Pengunjung diterima di Pos 1."
+            elif action == "checkin_anomaly_main":
+                note = (data.catatan_security or "").strip()
+                if not note:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Catatan security untuk pengunjung anomali wajib diisi.",
+                    )
+                if data.anomaly_month is None:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Periode anomali wajib disertakan.",
+                    )
+                try:
+                    month_bounds(data.anomaly_month)
+                except ValueError as error:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Format periode anomali tidak valid.",
+                    ) from error
+                anomaly = await _visitor_anomaly_for_month(
+                    visit.id_pengunjung,
+                    data.anomaly_month,
+                    db,
+                )
+                if anomaly is None:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Status anomali sudah tidak berlaku. Pindai barcode kembali.",
+                    )
+
+                action_result = await db.execute(
+                    select(AnomalyAction).where(
+                        AnomalyAction.identitas_pengunjung == visit.id_pengunjung,
+                        AnomalyAction.periode_bulan == data.anomaly_month,
+                    )
+                )
+                anomaly_action = action_result.scalars().first()
+                if anomaly_action is None:
+                    anomaly_action = AnomalyAction(
+                        identitas_pengunjung=visit.id_pengunjung,
+                        periode_bulan=data.anomaly_month,
+                        skor_ki=anomaly["skor"],
+                        status_teguran="Menunggu persetujuan",
+                        catatan="",
+                        actor_role="security",
+                        ditindak_oleh=user.nama,
+                    )
+                    db.add(anomaly_action)
+                anomaly_action.skor_ki = anomaly["skor"]
+                anomaly_action.status_teguran = "Menunggu persetujuan"
+                anomaly_action.catatan_security = note
+                anomaly_action.security_by = user.nama
+                anomaly_action.security_visit_id = visit.id_kunjungan
+                anomaly_action.security_at = now
+
+                visit.status = "DALAM_KUNJUNGAN"
+                visit.check_in_time = now
+                log_action = "GERBANG_IN_ANOMALI_DISETUJUI_SECURITY"
+                detail = (
+                    f"Pengunjung anomali bulan {data.anomaly_month} diizinkan masuk. "
+                    f"Catatan security: {note}"
+                )
+            else:
+                visit.status = "DITOLAK"
+                visit.check_in_time = now
+                log_action = "GERBANG_IN_TOLAK"
                 log_result = "GAGAL"
-            detail = "Pengunjung diterima di Pos 1." if action == "checkin_main" else (
-                f"Data ditolak: {data.alasan_selesai or 'Data tidak sesuai.'}"
-            )
+                detail = f"Data ditolak: {data.alasan_selesai or 'Data tidak sesuai.'}"
         elif action == "checkin_dest":
             if main_post or data.destination_id is None:
                 raise HTTPException(status_code=403, detail="Aksi ini hanya untuk pos tujuan")
