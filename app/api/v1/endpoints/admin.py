@@ -16,7 +16,7 @@ from pydantic import BaseModel
 from starlette.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy import func, desc
+from sqlalchemy import func, desc, or_
 from app.core.database import get_db
 from app.models.visit import Visit, VisitDestination
 from app.models.log import ActivityLog
@@ -74,6 +74,13 @@ def _import_text(value) -> str:
     if re.fullmatch(r"\d+\.0", text):
         return text[:-2]
     return "" if text == "-" else text
+
+
+def _visitor_import_key(nama: str, telepon: str | None) -> tuple[str, str]:
+    phone = _import_text(telepon)
+    if phone:
+        return "telepon", phone
+    return "nama", nama.strip()
 
 
 def _parse_import_datetime(value, required: bool = False) -> datetime | None:
@@ -851,21 +858,34 @@ async def import_visitors(
                 "message": f"Import selesai: 0 baris berhasil, {skipped} baris dilewati.",
             }
 
-        visitor_names = sorted({record["nama"] for record in records})
+        visitor_phones = sorted(
+            {record["telepon"] for record in records if record["telepon"]}
+        )
+        visitor_names_without_phone = sorted(
+            {record["nama"] for record in records if not record["telepon"]}
+        )
         existing_visitors = []
-        for name_batch in _chunks(visitor_names):
+        for phone_batch in _chunks(visitor_phones):
             result = await db.execute(
-                select(Visitor).where(Visitor.nama.in_(name_batch))
+                select(Visitor).where(Visitor.telepon.in_(phone_batch))
+            )
+            existing_visitors.extend(result.scalars().all())
+        for name_batch in _chunks(visitor_names_without_phone):
+            result = await db.execute(
+                select(Visitor).where(
+                    Visitor.nama.in_(name_batch),
+                    or_(Visitor.telepon.is_(None), Visitor.telepon == ""),
+                )
             )
             existing_visitors.extend(result.scalars().all())
         visitor_by_key = {}
         for visitor in existing_visitors:
-            key = (visitor.nama.strip(), _import_text(visitor.telepon))
+            key = _visitor_import_key(visitor.nama, visitor.telepon)
             visitor_by_key.setdefault(key, visitor)
 
         new_visitors = []
         for record in records:
-            key = (record["nama"], record["telepon"] or "")
+            key = _visitor_import_key(record["nama"], record["telepon"])
             if key not in visitor_by_key:
                 visitor = Visitor(
                     nama=record["nama"],
@@ -939,7 +959,7 @@ async def import_visitors(
             visit = Visit(
                 id_kunjungan=visit_id,
                 id_pengunjung=visitor_by_key[
-                    (record["nama"], record["telepon"] or "")
+                    _visitor_import_key(record["nama"], record["telepon"])
                 ].id_pengunjung,
                 id_kendaraan=(
                     record["vehicle"].id_kendaraan if record["vehicle"] else None
@@ -1029,13 +1049,18 @@ async def get_anomalies(
     db: AsyncSession = Depends(get_db),
 ):
     selected_month = await _get_month_anomalies(month, db)
-    pending_reviews = await _get_pending_security_anomalies(db)
+    pending_reviews = await _get_pending_security_anomalies(db, month)
     rows_by_period = {
-        (item["identitas_pengunjung"], item["periode_bulan"]): item
+        (
+            item["identitas_pengunjung"],
+            item.get("entry_month", item["periode_bulan"]),
+        ): item
         for item in selected_month
     }
     for item in pending_reviews:
-        rows_by_period[(item["identitas_pengunjung"], item["periode_bulan"])] = item
+        rows_by_period[
+            (item["identitas_pengunjung"], item.get("entry_month", item["periode_bulan"]))
+        ] = item
     return sorted(
         rows_by_period.values(),
         key=lambda item: (
@@ -1113,27 +1138,61 @@ async def _get_month_anomalies(month: str, db: AsyncSession) -> list[dict]:
     return data
 
 
-async def _get_pending_security_anomalies(db: AsyncSession) -> list[dict]:
+async def _get_pending_security_anomalies(
+    db: AsyncSession,
+    selected_month: str,
+) -> list[dict]:
     result = await db.execute(
-        select(
-            AnomalyAction.identitas_pengunjung,
-            AnomalyAction.periode_bulan,
-        ).where(AnomalyAction.status_teguran == "Menunggu persetujuan")
-    )
-    pending_pairs = result.all()
-    visitors_by_month: dict[str, set[int]] = {}
-    for visitor_id, month in pending_pairs:
-        visitors_by_month.setdefault(month, set()).add(visitor_id)
-
-    pending = []
-    for month, visitor_ids in visitors_by_month.items():
-        rows = await _get_month_anomalies(month, db)
-        pending.extend(
-            item
-            for item in rows
-            if item["identitas_pengunjung"] in visitor_ids
-            and item["status_teguran"] == "Menunggu persetujuan"
+        select(AnomalyAction).where(
+            AnomalyAction.status_teguran == "Menunggu persetujuan"
         )
+    )
+    pending = []
+    for action in result.scalars().all():
+        rows = await _get_month_anomalies(action.periode_bulan, db)
+        anomaly = next(
+            (
+                item
+                for item in rows
+                if item["identitas_pengunjung"] == action.identitas_pengunjung
+                and item["status_teguran"] == "Menunggu persetujuan"
+            ),
+            None,
+        )
+        if anomaly is None:
+            continue
+
+        pending_item = dict(anomaly)
+        pending_item["status"] = "Anomali"
+        pending_item["is_anomaly"] = True
+        pending_item["entry_month"] = action.periode_bulan
+        if action.security_visit_id:
+            visit_result = await db.execute(
+                select(Visit, Visitor)
+                .join(Visitor, Visit.id_pengunjung == Visitor.id_pengunjung)
+                .where(Visit.id_kunjungan == action.security_visit_id)
+            )
+            visit_row = visit_result.first()
+            if visit_row is not None:
+                visit, visitor = visit_row
+                entry_time = visit.check_in_time or action.security_at
+                if entry_time is not None:
+                    if entry_time.tzinfo is None:
+                        entry_time = entry_time.replace(tzinfo=timezone.utc)
+                    pending_item["entry_month"] = entry_time.astimezone(
+                        _IMPORT_TIMEZONE
+                    ).strftime("%Y-%m")
+                pending_item.update(
+                    {
+                        "kode": visit.kode_qr,
+                        "kode_qr": visit.kode_qr,
+                        "nama": visitor.nama,
+                        "nomor_telepon": visitor.telepon,
+                        "security_visit_id": visit.id_kunjungan,
+                    }
+                )
+        if pending_item["entry_month"] == selected_month:
+            pending.append(pending_item)
     return pending
 
 

@@ -115,6 +115,17 @@
           }
 
           const data = await res.json();
+          const profileResponse = await fetch("/api/v1/auth/me", {
+            headers: { Authorization: `Bearer ${data.access_token}` },
+          });
+          if (!profileResponse.ok) {
+            throw new Error("Gagal memverifikasi akun admin");
+          }
+
+          const profile = await profileResponse.json();
+          if (profile.peran !== "admin") {
+            throw new Error("Akses ditolak. Anda bukan Admin");
+          }
 
           // Simpan Token di Cookie (berlaku 1 hari)
           document.cookie = `access_token=${data.access_token}; path=/; max-age=86400; SameSite=Strict`;

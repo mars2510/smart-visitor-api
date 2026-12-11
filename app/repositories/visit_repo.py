@@ -7,6 +7,14 @@ class VisitRepository:
     def __init__(self, db: AsyncSession):
         self.db = db
 
+    async def get_visitor_by_phone(self, telepon: str):
+        result = await self.db.execute(
+            select(Visitor)
+            .where(Visitor.telepon == telepon)
+            .order_by(Visitor.id_pengunjung)
+        )
+        return result.scalars().first()
+
     async def get_visitor_by_name_phone(self, nama: str, telepon: str):
         result = await self.db.execute(select(Visitor).where(Visitor.nama == nama, Visitor.telepon == telepon))
         return result.scalars().first()

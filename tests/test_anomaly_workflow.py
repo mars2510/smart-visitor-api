@@ -25,6 +25,9 @@ class _Scalars:
     def first(self):
         return self.value
 
+    def all(self):
+        return self.value if isinstance(self.value, list) else [self.value]
+
 
 class _Result:
     def __init__(self, value):
@@ -242,7 +245,7 @@ class AnomalyWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(action.status_teguran, "Menunggu persetujuan")
         self.assertEqual(action.catatan_security, "Sudah ditegur dan diberi arahan.")
 
-    async def test_pending_security_review_is_visible_across_selected_months(self):
+    async def test_pending_security_review_is_visible_in_entry_month(self):
         selected_month_row = {
             "identitas_pengunjung": 10,
             "periode_bulan": "2026-12",
@@ -253,6 +256,7 @@ class AnomalyWorkflowTests(unittest.IsolatedAsyncioTestCase):
         pending_review = {
             "identitas_pengunjung": 42,
             "periode_bulan": "2026-11",
+            "entry_month": "2026-12",
             "status": "Anomali",
             "skor_anomali": 0.62,
             "nama": "Pengunjung Bulan Lalu",
@@ -278,6 +282,116 @@ class AnomalyWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn(pending_review, result)
         self.assertIn(selected_month_row, result)
+
+    async def test_pending_review_uses_security_visit_qr_and_replaces_month_row(self):
+        action = SimpleNamespace(
+            identitas_pengunjung=42,
+            periode_bulan="2026-01",
+            security_visit_id="visit-october",
+            security_at=datetime(2026, 10, 10, tzinfo=timezone.utc),
+        )
+        visit = SimpleNamespace(
+            id_kunjungan="visit-october",
+            id_pengunjung=42,
+            kode_qr="QR-OCTOBER",
+            check_in_time=datetime(2026, 10, 10, tzinfo=timezone.utc),
+        )
+        visitor = SimpleNamespace(nama="Ahmad", telepon="08123456789")
+        source_row = {
+            "identitas_pengunjung": 42,
+            "periode_bulan": "2026-01",
+            "status": "Normal",
+            "status_teguran": "Menunggu persetujuan",
+            "kode_qr": "QR-JANUARY",
+            "nama": "Ahmad",
+            "skor_anomali": 0.62,
+        }
+        selected_month_row = {
+            "identitas_pengunjung": 42,
+            "periode_bulan": "2026-10",
+            "status": "Normal",
+            "status_teguran": "Belum ditegur",
+            "kode_qr": "QR-OCTOBER",
+            "nama": "Ahmad",
+            "skor_anomali": 0.4,
+        }
+        db = SimpleNamespace(
+            execute=AsyncMock(
+                side_effect=[
+                    SimpleNamespace(scalars=lambda: _Scalars([action])),
+                    SimpleNamespace(first=lambda: (visit, visitor)),
+                ]
+            )
+        )
+
+        with (
+            patch.object(
+                admin_endpoints,
+                "_get_month_anomalies",
+                new=AsyncMock(side_effect=[[selected_month_row], [source_row]]),
+            ),
+        ):
+            result = await admin_endpoints.get_anomalies(
+                "2026-10",
+                SimpleNamespace(peran="admin"),
+                db,
+            )
+
+        ahmad_rows = [item for item in result if item["identitas_pengunjung"] == 42]
+        self.assertEqual(len(ahmad_rows), 1)
+        self.assertEqual(ahmad_rows[0]["kode_qr"], "QR-OCTOBER")
+        self.assertEqual(ahmad_rows[0]["entry_month"], "2026-10")
+        self.assertEqual(ahmad_rows[0]["periode_bulan"], "2026-01")
+        self.assertEqual(ahmad_rows[0]["status_teguran"], "Menunggu persetujuan")
+        self.assertEqual(ahmad_rows[0]["status"], "Anomali")
+        self.assertTrue(ahmad_rows[0]["is_anomaly"])
+
+    async def test_pending_entry_from_december_does_not_duplicate_january_row(self):
+        action = SimpleNamespace(
+            identitas_pengunjung=42,
+            periode_bulan="2026-01",
+            security_visit_id="visit-december",
+            security_at=datetime(2026, 12, 10, tzinfo=timezone.utc),
+        )
+        visit = SimpleNamespace(
+            id_kunjungan="visit-december",
+            id_pengunjung=42,
+            kode_qr="QR-DECEMBER",
+            check_in_time=datetime(2026, 12, 10, tzinfo=timezone.utc),
+        )
+        visitor = SimpleNamespace(nama="Ahmad", telepon="08123456789")
+        source_row = {
+            "identitas_pengunjung": 42,
+            "periode_bulan": "2026-01",
+            "status": "Anomali",
+            "status_teguran": "Menunggu persetujuan",
+            "kode_qr": "QR-JANUARY",
+            "nama": "Ahmad",
+            "skor_anomali": 0.62,
+        }
+        db = SimpleNamespace(
+            execute=AsyncMock(
+                side_effect=[
+                    SimpleNamespace(scalars=lambda: _Scalars([action])),
+                    SimpleNamespace(first=lambda: (visit, visitor)),
+                ]
+            )
+        )
+
+        with patch.object(
+            admin_endpoints,
+            "_get_month_anomalies",
+            new=AsyncMock(side_effect=[[source_row], [source_row]]),
+        ):
+            result = await admin_endpoints.get_anomalies(
+                "2026-01",
+                SimpleNamespace(peran="admin"),
+                db,
+            )
+
+        ahmad_rows = [item for item in result if item["identitas_pengunjung"] == 42]
+        self.assertEqual(len(ahmad_rows), 1)
+        self.assertEqual(ahmad_rows[0]["kode_qr"], "QR-JANUARY")
 
 
 if __name__ == "__main__":

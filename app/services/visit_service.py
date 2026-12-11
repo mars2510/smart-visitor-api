@@ -19,11 +19,15 @@ class VisitService:
 
     async def register_visit(self, data: dict, is_lainnya: bool = False) -> Visit:
         nama = data.get("nama") or data.get("nama_lengkap")
-        telepon = data.get("telepon")
+        telepon = (data.get("telepon") or "").strip() or None
         alamat = data.get("alamat") or data.get("keterangan")
 
         # 1. Handle Visitor
-        visitor = await self.repo.get_visitor_by_name_phone(nama, telepon)
+        visitor = (
+            await self.repo.get_visitor_by_phone(telepon)
+            if telepon
+            else await self.repo.get_visitor_by_name_phone(nama, telepon)
+        )
         if not visitor:
             visitor = await self.repo.create_visitor(Visitor(nama=nama, telepon=telepon, alamat=alamat))
 
